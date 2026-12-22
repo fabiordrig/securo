@@ -1,0 +1,347 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright==1.55.0"]
+# ///
+"""Launch, check, drive and clean up a disposable Securo. Usage is in ../SKILL.md."""
+import argparse
+import ast
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+WORK = REPO / "tmp" / "verify-securo"  # tmp/ is in the repo's .gitignore
+STATE_DIR = WORK / "state"
+STATE = STATE_DIR / "state.json"
+PROFILE = STATE_DIR / "chrome"
+PROJECT = "securo-verify-" + hashlib.sha256(str(REPO).encode()).hexdigest()[:8]
+EMAIL = "verify@example.com"
+SERVICES = ["db", "redis", "backend", "frontend", "celery-worker"]
+
+
+def die(message):
+    sys.exit(f"FAIL {message}")
+
+
+def load():
+    if not STATE.exists():
+        die("nothing launched from this checkout; run `launch`")
+    return json.loads(STATE.read_text())
+
+
+def store(state):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE.touch(mode=0o600)
+    STATE.write_text(json.dumps(state, indent=2))
+
+
+def source_id():
+    """Commit plus a hash of uncommitted backend/ and frontend/ changes."""
+    def git(*args):
+        return subprocess.run(["git", "-C", REPO, *args], check=True, capture_output=True).stdout
+
+    digest = hashlib.sha256(git("diff", "HEAD", "--", "backend", "frontend"))
+    for name in git("ls-files", "-z", "-o", "--exclude-standard", "backend", "frontend").split(b"\0"):
+        if name:
+            digest.update(name + (REPO / name.decode()).read_bytes())
+    return git("rev-parse", "--short=8", "HEAD").decode().strip() + "-" + digest.hexdigest()[:8]
+
+
+def compose(state, *args, **kwargs):
+    # Clean environment and no .env: provider keys in the owner's shell or
+    # checkout must never reach this instance.
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR") or k.startswith("DOCKER_")}
+    env |= {
+        "VERIFY_PROJECT": PROJECT,
+        "VERIFY_SOURCE": state.get("source", "none"),
+        "VERIFY_BACKEND_PORT": str(state.get("backend_port", 0)),
+        "VERIFY_FRONTEND_PORT": str(state.get("frontend_port", 0)),
+        "FRONTEND_URL": f"http://localhost:{state.get('frontend_port', 0)}",
+        "TESOURO_DIRETO_ENABLED": "false",
+        "PERFORMANCE_BENCHMARKS_ENABLED": "false",
+    }
+    command = ["docker", "compose", "-p", PROJECT, "--project-directory", REPO, "--env-file", "/dev/null",
+               "-f", REPO / "docker-compose.yml", "-f", HERE / "compose.verify.yml", *args]
+    return subprocess.run(command, env=env, text=True, **kwargs)
+
+
+def http(method, url, body=None, token=None, form=False):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    data = None
+    if body is not None:
+        data = (urllib.parse.urlencode(body) if form else json.dumps(body)).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
+    with urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method), timeout=15) as r:
+        raw = r.read()
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw.decode(errors="replace")
+
+
+def base(state):
+    return f"http://localhost:{state['frontend_port']}"
+
+
+def token_for(state):
+    answer = http("POST", base(state) + "/api/auth/login",
+                  {"username": EMAIL, "password": state["password"]}, form=True)
+    return answer["access_token"]
+
+
+def wait_for(what, check, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        with contextlib.suppress(Exception):
+            if check():
+                return
+        time.sleep(0.5)
+    die(f"{what} not ready after {seconds}s; see `securo logs`, then `securo cleanup`")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def chrome_alive(state):
+    """True only for the Chrome this script started (its profile is on the command line)."""
+    if not state.get("chrome_pid"):
+        return False
+    ps = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(state["chrome_pid"])], capture_output=True, text=True)
+    return str(PROFILE) in ps.stdout
+
+
+def start_chrome(state):
+    if chrome_alive(state):
+        return
+    candidates = [os.environ.get("CHROME"), "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  shutil.which("google-chrome"), shutil.which("chromium")]
+    binary = next((c for c in candidates if c and Path(c).exists()), None) or die("no Chrome found; set CHROME=<path>")
+    shutil.rmtree(PROFILE, ignore_errors=True)
+    PROFILE.mkdir(parents=True)
+    process = subprocess.Popen(
+        [binary, "--headless=new", f"--user-data-dir={PROFILE}", "--remote-debugging-port=0",
+         "--window-size=1440,1100", "--lang=en-US", "--no-first-run", "--no-default-browser-check",
+         "--use-mock-keychain", "--disable-sync", "--disable-background-networking",
+         "--disable-component-update", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    state["chrome_pid"] = process.pid
+    store(state)
+    wait_for("Chrome", (PROFILE / "DevToolsActivePort").exists, 30)
+
+
+def launch(_):
+    if subprocess.run(["docker", "info"], capture_output=True).returncode:
+        die("Docker is not running; start it (OrbStack: `open -g -a OrbStack`) and stop it again when done")
+    state = json.loads(STATE.read_text()) if STATE.exists() else {
+        "password": secrets.token_urlsafe(18), "frontend_port": free_port(), "backend_port": free_port(),
+        "run": datetime.now().strftime("%Y%m%d-%H%M%S")}
+    state["source"] = source_id()
+    store(state)
+    print(f"building {PROJECT} from {state['source']}", flush=True)
+    if compose(state, "build", "--quiet", "backend", "frontend").returncode:
+        die("image build failed")
+    # `up` waits for the database, for migrations to finish and for the backend's health check.
+    if compose(state, "up", "-d", "--quiet-pull", "--wait", "--wait-timeout", "240", *SERVICES).returncode:
+        die("stack did not start; see `securo logs`, then `securo cleanup`")
+    wait_for("frontend", lambda: http("GET", base(state) + "/api/health")["status"] == "healthy", 90)
+    if not http("GET", base(state) + "/api/setup/status")["has_users"]:
+        http("POST", base(state) + "/api/setup/create-admin",
+             {"email": EMAIL, "password": state["password"], "currency": "USD", "name": "Verify", "language": "en"})
+        # Scaffolding: skip the first-run conversation so runs start on the dashboard.
+        token = token_for(state)
+        prefs = http("GET", base(state) + "/api/users/me", token=token)["preferences"]
+        http("PATCH", base(state) + "/api/users/me",
+             {"preferences": prefs | {"onboarding_completed": True, "first_access_confirmed": True}}, token)
+    start_chrome(state)
+    with browser(state) as page:
+        login(state, page)
+    evidence(state).mkdir(parents=True, exist_ok=True)
+    print(f"READY {base(state)}\nevidence {evidence(state)}")
+
+
+def evidence(state):
+    return WORK / "evidence" / state["run"]
+
+
+@contextlib.contextmanager
+def browser(state):
+    from playwright.sync_api import sync_playwright
+
+    if not chrome_alive(state):
+        die("the verification Chrome is gone; run `launch` again")
+    port = (PROFILE / "DevToolsActivePort").read_text().splitlines()[0]
+    with sync_playwright() as p:
+        context = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}").contexts[0]
+        page = context.pages[0] if context.pages else context.new_page()
+        page.set_default_timeout(10_000)
+        yield page
+
+
+def login(state, page):
+    page.goto(base(state) + "/login")
+    # Vite compiles on the first visit, so the first page can take a while.
+    page.wait_for_function("location.pathname !== '/login' || document.querySelector('input[type=password]')", timeout=90_000)
+    if "/login" in page.url:
+        page.locator("input[type=email]").fill(EMAIL)
+        page.locator("input[type=password]").fill(state["password"])
+        page.locator("button[type=submit]").click()
+    page.get_by_role("link", name="Transactions", exact=True).first.wait_for(timeout=60_000)
+
+
+def query(state, sql):
+    """Rows as a list of dicts. The session is read-only: proofs never write."""
+    result = compose(state, "exec", "-T", "-e", "PGOPTIONS=-c default_transaction_read_only=on", "db",
+                     "psql", "-U", "postgres", "-d", "securo", "-v", "ON_ERROR_STOP=1", "-At", "-c",
+                     f"select coalesce(json_agg(q), '[]') from ({sql.strip().rstrip(';')}) q", capture_output=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def doctor(_):
+    state = load()
+    failed = False
+
+    def check(name, test):
+        nonlocal failed
+        try:
+            detail = test()
+            ok = bool(detail)
+        except Exception as e:
+            ok, detail = False, f"{type(e).__name__}: {e}"
+        failed |= not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
+
+    def running():
+        rows = compose(state, "ps", "--format", "{{.Service}} {{.State}}", capture_output=True).stdout.split("\n")
+        missing = [s for s in SERVICES if f"{s} running" not in rows]
+        if missing:
+            raise RuntimeError(f"not running: {missing}")
+        return PROJECT
+
+    def port():
+        mapped = compose(state, "port", "frontend", "5173", capture_output=True).stdout.strip()
+        return mapped == f"127.0.0.1:{state['frontend_port']}" and mapped
+
+    def source():
+        now = source_id()
+        for service in ("backend", "frontend"):
+            cid = compose(state, "ps", "-q", service, capture_output=True).stdout.strip()
+            label = subprocess.run(["docker", "inspect", "-f", '{{index .Config.Labels "securo.verify.source"}}', cid],
+                                   capture_output=True, text=True).stdout.strip()
+            if label != now:
+                raise RuntimeError(f"{service} runs {label}, checkout is {now}; run `launch` again")
+        return now
+
+    check("services running", running)
+    check("port is ours", port)
+    check("runs this checkout", source)
+    check("api through the frontend", lambda: http("GET", base(state) + "/api/health"))
+    check("migrations at head", lambda: "(head)" in compose(state, "exec", "-T", "backend", "alembic", "current", capture_output=True).stdout)
+    check("login works", lambda: http("GET", base(state) + "/api/users/me", token=token_for(state))["email"])
+    check("browser alive", lambda: chrome_alive(state) and f"pid {state['chrome_pid']}")
+    sys.exit(1 if failed else 0)
+
+
+def ui(args):
+    """Run Playwright code against the page that stays open between calls."""
+    from playwright.sync_api import expect
+
+    state = load()
+    code = sys.stdin.read() if args.code == "-" else args.code
+    out = evidence(state)
+    out.mkdir(parents=True, exist_ok=True)
+    with browser(state) as page:
+        def shot(name):
+            page.screenshot(path=out / f"{name}.png", animations="disabled")
+            (out / f"{name}.aria.yml").write_text(f"# {page.url}\n" + page.locator("body").aria_snapshot())
+            return str(out / f"{name}.png")
+
+        def api(path):
+            return http("GET", base(state) + path, token=page.evaluate("localStorage.getItem('token')"))
+
+        def save(name, data):
+            (out / f"{name}.json").write_text(json.dumps(data, indent=2, default=str))
+            return str(out / f"{name}.json")
+
+        def tree(selector="main"):
+            return page.locator(selector).first.aria_snapshot()
+
+        scope = {"page": page, "expect": expect, "re": re, "BASE": base(state), "OUT": out, "shot": shot, "api": api,
+                 "save": save, "tree": tree, "db": lambda sql: query(state, sql), "login": lambda: login(state, page),
+                 "go": lambda path: page.goto(base(state) + path)}
+        status = "ok"
+        try:
+            body = ast.parse(code)
+            last = body.body.pop() if body.body and isinstance(body.body[-1], ast.Expr) else None
+            exec(compile(body, "<ui>", "exec"), scope)
+            if last:
+                value = eval(compile(ast.Expression(last.value), "<ui>", "eval"), scope)
+                if isinstance(value, (list, dict)):
+                    value = json.dumps(value, indent=2, default=str)
+                if isinstance(value, (str, int, float)):
+                    print(value)
+        except Exception as e:
+            status = f"FAILED {type(e).__name__}: {str(e)[:900]}"
+            shot(f"failure-{datetime.now():%H%M%S}")
+        with (out / "actions.log").open("a") as log:
+            log.write(f"--- {datetime.now():%H:%M:%S} {status}\n{code.strip()}\n")
+    if status != "ok":
+        die(status)
+
+
+def cleanup(args):
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    if chrome_alive(state):
+        os.killpg(state["chrome_pid"], signal.SIGTERM)
+        for _ in range(50):
+            if not chrome_alive(state):
+                break
+            time.sleep(0.1)
+    if compose(state, "down", "-v", "--remove-orphans", "--timeout", "5").returncode:
+        die("docker compose down failed; state kept so cleanup can run again")
+    if args.images:
+        subprocess.run(["docker", "rmi", f"{PROJECT}-backend", f"{PROJECT}-frontend"])
+    shutil.rmtree(STATE_DIR, ignore_errors=True)
+    print(f"CLEAN {PROJECT}; evidence kept in {WORK / 'evidence'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("launch").set_defaults(run=launch)
+    commands.add_parser("doctor").set_defaults(run=doctor)
+    p = commands.add_parser("ui")
+    p.add_argument("code", nargs="?", default="-")
+    p.set_defaults(run=ui)
+    p = commands.add_parser("logs")
+    p.add_argument("services", nargs="*")
+    p.set_defaults(run=lambda a: compose(load(), "logs", "--no-color", "--tail", "80", *a.services))
+    p = commands.add_parser("cleanup")
+    p.add_argument("--images", action="store_true", help="also remove the two images it built")
+    p.set_defaults(run=cleanup)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

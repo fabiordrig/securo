@@ -1,0 +1,34 @@
+# Applied on top of docker-compose.yml by scripts/securo. The code comes from the
+# built images, not bind mounts, so a run writes nothing into the checkout and
+# cannot read the owner's .env or secrets/.
+x-verify-backend: &verify-backend
+  image: ${VERIFY_PROJECT}-backend
+  build: !reset null
+  volumes: !override
+    - attachments:/app/data/attachments
+    - agent_knowledge:/app/data/agent_knowledge
+  restart: "no"
+
+services:
+  db: { restart: "no" }
+  redis: { restart: "no" }
+  migrate: *verify-backend
+  celery-worker: *verify-backend
+  backend:
+    image: ${VERIFY_PROJECT}-backend
+    volumes: !override
+      - attachments:/app/data/attachments
+      - agent_knowledge:/app/data/agent_knowledge
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports: !override ["127.0.0.1:${VERIFY_BACKEND_PORT}:8000"]
+    labels: { securo.verify.source: "${VERIFY_SOURCE}" }
+    restart: "no"
+  frontend:
+    image: ${VERIFY_PROJECT}-frontend
+    volumes: !reset []
+    ports: !override ["127.0.0.1:${VERIFY_FRONTEND_PORT}:5173"]
+    environment:
+      # Set, so Vite does not ask GitHub for the latest release.
+      VITE_APP_VERSION: verify-${VERIFY_SOURCE}
+    labels: { securo.verify.source: "${VERIFY_SOURCE}" }
+    restart: "no"
