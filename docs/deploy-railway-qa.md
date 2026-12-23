@@ -19,7 +19,7 @@ Ficam fora: `mcp-server`, `plugins-runner` e `plugins-egress`, que o compose tam
 - **Build:** o Railway só aceita cache mount com o id do próprio serviço, por isso existe `.railway/backend.Dockerfile`. Ao subir a versão do Python ou do uv em `backend/Dockerfile`, suba lá também.
 - **Rede:** `backend.railway.internal:8000`, em IPv4 e IPv6. O nginx já descobre o DNS da plataforma. `/api` sai do mesmo domínio da tela, então não há CORS no uso normal; `FRONTEND_URL` recebe o domínio público.
 - **Volume:** pertence a um serviço só. Backup agendado fica indisponível (`BACKUP_STORAGE_SHARED=false`).
-- **IP do cliente:** são dois proxies, a borda do Railway e o nginx. Se o limite de tentativas de login bloquear pessoas diferentes juntas, revise `TRUSTED_PROXY_NETWORKS`.
+- **IP do cliente:** chegam ao backend três saltos (borda do Railway, proxy interno dela e o nginx), e o endereço da borda é público e varia. Por isso `TRUSTED_PROXY_HOPS=3` com confiança por posição. Só é seguro enquanto o backend não tiver domínio nem proxy TCP público.
 
 ## Segurança
 

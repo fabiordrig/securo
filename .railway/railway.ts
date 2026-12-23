@@ -36,9 +36,10 @@ export default defineRailway(() => {
       ...env,
       PORT: "8000",
       STORAGE_LOCAL_PATH: "/app/data/attachments",
-      // Two proxies: Railway's edge (100.64.0.0/10), then the frontend's nginx.
-      TRUSTED_PROXY_HOPS: "2",
-      TRUSTED_PROXY_NETWORKS: "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,100.64.0.0/10",
+      // The chain is always client, Railway's edge (a public address), its inner proxy, nginx.
+      // Trusted by position: only nginx reaches the backend, and the edge drops a forged header.
+      TRUSTED_PROXY_HOPS: "3",
+      TRUSTED_PROXY_NETWORKS: "0.0.0.0/0,::/0",
       WEBAUTHN_RP_ID: "${{frontend.RAILWAY_PUBLIC_DOMAIN}}",
       WEBAUTHN_ORIGIN: publicUrl,
     },
