@@ -23,6 +23,7 @@ FastAPI, SQLAlchemy (async), Alembic and Celery on Redis in `backend/`; React 19
 - **An account shows the name the person gave it.** `Account.name` is the bank's and comes back on every sync; what the person sees (labels, reports, search, sorting, exports) is `Account.shown_name`, or `account_shown_name()` from `app/models/account.py` in a query, and `getAccountName` in the frontend. An empty `display_name` counts as none. `tests/test_account_shown_name.py` fails on a new `Account.name` in `app/` unless the line is listed there with a reason.
 - **Every user-facing string is translated.** Add each key to `frontend/src/locales/en.json` and every other locale file; `src/locales/i18n.test.ts` fails on a missing or extra key or a placeholder mismatch.
 - **A new architecture decision, or a change to one, comes with an ADR** (`docs/adr/README.md`).
+- **A structural change waits for Fabio's ok.** Before changing the architecture, the data model, or an existing screen in a big way, show how it is today, every file that uses it and how it would become, then wait for the answer. Small changes don't need this.
 - **Conventional commits** (`feat:`, `fix:`, `docs:`, `refactor:`), one feature or fix per pull request, backend tests for new behavior.
 
 ## Commands
