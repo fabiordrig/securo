@@ -25,7 +25,7 @@ export default defineRailway(() => {
     PERFORMANCE_BENCHMARKS_ENABLED: "false",
   };
 
-  const data = volume("backend-data", { sizeMB: 1024 });
+  const data = volume("backend-data", { sizeMB: 1024, region: "us-east4-eqdc4a" });
   const backend = service("backend", {
     source,
     build: backendBuild,
