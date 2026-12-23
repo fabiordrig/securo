@@ -8,6 +8,7 @@ import argparse
 import ast
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -31,6 +32,8 @@ STATE_DIR = WORK / "state"
 STATE = STATE_DIR / "state.json"
 PROFILE = STATE_DIR / "chrome"
 PROJECT = "securo-verify-" + hashlib.sha256(str(REPO).encode()).hexdigest()[:8]
+QA_WORK = REPO / "tmp" / "qa-cliente"  # the qa-cliente skill: a browser only, for any URL
+QA_ACCOUNT = QA_WORK / "conta.json"
 EMAIL = "verify@example.com"
 SERVICES = ["db", "redis", "backend", "frontend", "celery-worker"]
 
@@ -39,9 +42,17 @@ def die(message):
     sys.exit(f"FAIL {message}")
 
 
+def use_qa_paths():
+    global WORK, STATE_DIR, STATE, PROFILE
+    WORK = QA_WORK
+    STATE_DIR = WORK / "state"
+    STATE = STATE_DIR / "state.json"
+    PROFILE = STATE_DIR / "chrome"
+
+
 def load():
     if not STATE.exists():
-        die("nothing launched from this checkout; run `launch`")
+        die("nothing open; run `qa-open`" if WORK == QA_WORK else "nothing launched from this checkout; run `launch`")
     return json.loads(STATE.read_text())
 
 
@@ -96,7 +107,7 @@ def http(method, url, body=None, token=None, form=False):
 
 
 def base(state):
-    return f"http://localhost:{state['frontend_port']}"
+    return state.get("url") or f"http://localhost:{state['frontend_port']}"
 
 
 def token_for(state):
@@ -187,7 +198,7 @@ def browser(state):
     from playwright.sync_api import sync_playwright
 
     if not chrome_alive(state):
-        die("the verification Chrome is gone; run `launch` again")
+        die("the Chrome this script started is gone; run `launch` or `qa-open` again")
     port = (PROFILE / "DevToolsActivePort").read_text().splitlines()[0]
     with sync_playwright() as p:
         context = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}").contexts[0]
@@ -264,59 +275,147 @@ def doctor(_):
 
 def ui(args):
     """Run Playwright code against the page that stays open between calls."""
-    from playwright.sync_api import expect
-
     state = load()
-    code = sys.stdin.read() if args.code == "-" else args.code
-    out = evidence(state)
-    out.mkdir(parents=True, exist_ok=True)
-    with browser(state) as page:
-        def shot(name):
-            page.screenshot(path=out / f"{name}.png", animations="disabled")
-            (out / f"{name}.aria.yml").write_text(f"# {page.url}\n" + page.locator("body").aria_snapshot())
-            return str(out / f"{name}.png")
 
+    def extras(page):
         def api(path):
             return http("GET", base(state) + path, token=page.evaluate("localStorage.getItem('token')"))
 
+        return {"api": api, "db": lambda sql: query(state, sql), "login": lambda: login(state, page)}
+
+    run_code(state, args.code, extras)
+
+
+def run_code(state, code, extras, secret=None):
+    from playwright.sync_api import expect
+
+    code = sys.stdin.read() if code == "-" else code
+    out = evidence(state)
+    out.mkdir(parents=True, exist_ok=True)
+    problems = []
+
+    def clean(text):
+        return text.replace(secret, "***") if secret else text
+
+    with browser(state) as page:
+        def path_of(url):  # query strings may carry tokens
+            return url.split("?")[0].split("#")[0]
+
+        def shot(name):
+            page.screenshot(path=out / f"{name}.png", animations="disabled")
+            (out / f"{name}.aria.yml").write_text(clean(f"# {path_of(page.url)}\n" + page.locator("body").aria_snapshot()))
+            return str(out / f"{name}.png")
+
         def save(name, data):
-            (out / f"{name}.json").write_text(json.dumps(data, indent=2, default=str))
+            (out / f"{name}.json").write_text(clean(json.dumps(data, indent=2, default=str)))
             return str(out / f"{name}.json")
 
         def tree(selector="main"):
             return page.locator(selector).first.aria_snapshot()
 
-        scope = {"page": page, "expect": expect, "re": re, "BASE": base(state), "OUT": out, "shot": shot, "api": api,
-                 "save": save, "tree": tree, "db": lambda sql: query(state, sql), "login": lambda: login(state, page),
-                 "go": lambda path: page.goto(base(state) + path)}
+        page.on("console", lambda m: problems.append(f"console {m.text}") if m.type == "error" else None)
+        page.on("pageerror", lambda e: problems.append(f"exception {e}"))
+        page.on("requestfailed", lambda r: problems.append(f"network {r.method} {path_of(r.url)} {r.failure}"))
+        page.on("response", lambda r: problems.append(f"http {r.status} {r.request.method} {path_of(r.url)}") if r.status >= 400 else None)
+
+        scope = {"page": page, "expect": expect, "re": re, "BASE": base(state), "OUT": out, "shot": shot,
+                 "save": save, "tree": tree, "go": lambda path: page.goto(base(state) + path)} | extras(page)
         status = "ok"
         try:
             body = ast.parse(code)
             last = body.body.pop() if body.body and isinstance(body.body[-1], ast.Expr) else None
-            exec(compile(body, "<ui>", "exec"), scope)
-            if last:
-                value = eval(compile(ast.Expression(last.value), "<ui>", "eval"), scope)
-                if isinstance(value, (list, dict)):
-                    value = json.dumps(value, indent=2, default=str)
-                if isinstance(value, (str, int, float)):
-                    print(value)
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                try:
+                    exec(compile(body, "<ui>", "exec"), scope)
+                    if last:
+                        value = eval(compile(ast.Expression(last.value), "<ui>", "eval"), scope)
+                        if isinstance(value, (list, dict)):
+                            value = json.dumps(value, indent=2, default=str)
+                        if isinstance(value, (str, int, float)):
+                            print(value)
+                finally:
+                    sys.__stdout__.write(clean(printed.getvalue()))
         except Exception as e:
-            status = f"FAILED {type(e).__name__}: {str(e)[:900]}"
+            status = clean(f"FAILED {type(e).__name__}: {str(e)[:900]}")
             shot(f"failure-{datetime.now():%H%M%S}")
+        stamp = f"{datetime.now():%H:%M:%S}"
         with (out / "actions.log").open("a") as log:
-            log.write(f"--- {datetime.now():%H:%M:%S} {status}\n{code.strip()}\n")
+            log.write(clean(f"--- {stamp} {status}\n{code.strip()}\n"))
+        if problems:
+            with (out / "browser-errors.log").open("a") as log:
+                log.write(clean("".join(f"{stamp} {p}\n" for p in problems)))
+            print(f"[{len(problems)} browser error(s) in browser-errors.log]", file=sys.stderr)
     if status != "ok":
         die(status)
 
 
-def cleanup(args):
-    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+def qa_account(local):
+    """Test account: environment, then the ignored file, then the local instance's own."""
+    account = {"email": os.environ.get("QA_EMAIL"), "password": os.environ.get("QA_PASSWORD")}
+    if not all(account.values()) and QA_ACCOUNT.exists():
+        account = json.loads(QA_ACCOUNT.read_text())
+    if not all(account.values()) and local:
+        account = {"email": EMAIL, "password": local["password"]}
+    return account
+
+
+def qa_open(args):
+    """Open a clean browser on a URL. Without one, on the instance `launch` started here."""
+    local = None if args.url else load()
+    url = (args.url or base(local)).rstrip("/")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and parts.hostname not in ("localhost", "127.0.0.1"):
+        die("a deployed URL must use https")
+    use_qa_paths()
+    if STATE.exists():
+        die("a QA browser is already open in this checkout; run `qa-close` first")
+    state = {"url": url, "local_account": {"password": local["password"]} if local else None,
+             "run": datetime.now().strftime("%Y%m%d-%H%M%S")}
+    store(state)
+    evidence(state).mkdir(parents=True, exist_ok=True)
+    start_chrome(state)
+    print(f"OPEN {url}\nevidence {evidence(state)}")
+
+
+def qa(args):
+    """Like `ui`, with only what a customer has: no api() and no db()."""
+    use_qa_paths()
+    state = load()
+    account = qa_account(state["local_account"])
+
+    def extras(page):
+        def fill_login():
+            """Type the test account into the sign-in or first-setup form on screen. Does not submit."""
+            if not all(account.values()):
+                raise RuntimeError(f"no test account: set QA_EMAIL and QA_PASSWORD, or write {QA_ACCOUNT}")
+            page.locator("input[type=email]").fill(account["email"])
+            for field in page.locator("input[type=password]").all():
+                field.fill(account["password"])
+
+        return {"fill_login": fill_login}
+
+    run_code(state, args.code, extras, secret=account.get("password"))
+
+
+def qa_close(_):
+    use_qa_paths()
+    stop_chrome(json.loads(STATE.read_text()) if STATE.exists() else {})
+    shutil.rmtree(STATE_DIR, ignore_errors=True)
+    print(f"CLOSED; evidence kept in {WORK / 'evidence'}")
+
+
+def stop_chrome(state):
     if chrome_alive(state):
         os.killpg(state["chrome_pid"], signal.SIGTERM)
         for _ in range(50):
             if not chrome_alive(state):
                 break
             time.sleep(0.1)
+
+
+def cleanup(args):
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    stop_chrome(state)
     if compose(state, "down", "-v", "--remove-orphans", "--timeout", "5").returncode:
         die("docker compose down failed; state kept so cleanup can run again")
     if args.images:
@@ -333,6 +432,13 @@ def main():
     p = commands.add_parser("ui")
     p.add_argument("code", nargs="?", default="-")
     p.set_defaults(run=ui)
+    p = commands.add_parser("qa-open", help="browser only, for the qa-cliente skill")
+    p.add_argument("url", nargs="?")
+    p.set_defaults(run=qa_open)
+    p = commands.add_parser("qa")
+    p.add_argument("code", nargs="?", default="-")
+    p.set_defaults(run=qa)
+    commands.add_parser("qa-close").set_defaults(run=qa_close)
     p = commands.add_parser("logs")
     p.add_argument("services", nargs="*")
     p.set_defaults(run=lambda a: compose(load(), "logs", "--no-color", "--tail", "80", *a.services))

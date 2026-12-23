@@ -53,6 +53,8 @@ The value of the last expression is printed. An exception exits 1 and saves `fai
 $S ui 'go("/budgets"); page.get_by_label("Previous month").wait_for(); tree()'
 ```
 
+Console errors, failed requests and HTTP errors seen during a call go to `browser-errors.log` in the evidence folder. `qa-open`, `qa` and `qa-close` belong to the [qa-cliente](../qa-cliente/SKILL.md) skill: a separate browser, for any URL, without `api` or `db`.
+
 ## Evidence
 
 Everything goes to `tmp/verify-securo/evidence/<launch time>/`, which git ignores. `actions.log` records each `ui` call and its result. A proof has:
